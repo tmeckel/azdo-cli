@@ -51,7 +51,7 @@ github.com/charmbracelet/glamour
 github.com/charmbracelet/glamour/ansi
 github.com/charmbracelet/glamour/internal/autolink
 github.com/charmbracelet/glamour/styles
-# github.com/charmbracelet/lipgloss v1.1.1-0.20250404203927-76690c660834
+# github.com/charmbracelet/lipgloss v1.1.1
 ## explicit; go 1.18
 github.com/charmbracelet/lipgloss
 github.com/charmbracelet/lipgloss/table
