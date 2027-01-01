@@ -67,6 +67,10 @@ func (l *moduleLoader) LoadInitModules() ([]*Query, error) {
 }
 
 func (l *moduleLoader) LoadModuleWithMeta(name string, meta map[string]any) (*Query, error) {
+	return l.loadModule(name, meta, true)
+}
+
+func (l *moduleLoader) loadModule(name string, meta map[string]any, resolve bool) (*Query, error) {
 	path, err := l.lookupModule(name, ".jq", meta)
 	if err != nil {
 		return nil, err
@@ -75,7 +79,12 @@ func (l *moduleLoader) LoadModuleWithMeta(name string, meta map[string]any) (*Qu
 	if err != nil {
 		return nil, err
 	}
-	q, err := parseModule(string(cnt), filepath.Dir(path))
+	var q *Query
+	if resolve {
+		q, err = parseModule(string(cnt), filepath.Dir(path))
+	} else {
+		q, err = Parse(string(cnt))
+	}
 	if err != nil {
 		return nil, &queryParseError{path, string(cnt), err}
 	}
@@ -117,9 +126,18 @@ func (l *moduleLoader) LoadJSONWithMeta(name string, meta map[string]any) (any, 
 
 func (l *moduleLoader) lookupModule(name, extension string, meta map[string]any) (string, error) {
 	paths := l.paths
-	if path, ok := meta["search"].(string); ok {
-		if path = resolvePath(path, ""); path != "" {
-			paths = append([]string{path}, paths...)
+	if search, ok := meta["search"]; ok {
+		searches, ok := search.([]any)
+		if !ok {
+			searches = []any{search}
+		}
+		paths = nil
+		for _, path := range searches {
+			if path, ok := path.(string); ok {
+				if path = resolvePath(path, ""); path != "" {
+					paths = append(paths, path)
+				}
+			}
 		}
 	}
 	for _, base := range paths {
@@ -144,11 +162,17 @@ func parseModule(cnt, dir string) (*Query, error) {
 		if i.Meta != nil {
 			for _, e := range i.Meta.KeyVals {
 				if e.Key == "search" || e.KeyString == "search" {
-					if path, ok := e.Val.toString(); ok {
-						if path = resolvePath(path, dir); path != "" {
-							e.Val.Str = path
-						} else {
-							e.Val.Null = true
+					vs := []*ConstTerm{e.Val}
+					if e.Val.Array != nil {
+						vs = e.Val.Array.Elems
+					}
+					for _, v := range vs {
+						if path, ok := v.toString(); ok {
+							if path = resolvePath(path, dir); path != "" {
+								v.Str = path
+							} else {
+								v.Null = true
+							}
 						}
 					}
 				}
