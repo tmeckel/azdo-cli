@@ -1,10 +1,11 @@
 package gojq
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,12 +17,14 @@ type compiler struct {
 	variables     []string
 	customFuncs   map[string]function
 	inputIter     Iter
+	inputMu       sync.Mutex
 	codes         []*code
 	codeinfos     []codeinfo
 	builtinScope  *scopeinfo
 	scopes        []*scopeinfo
 	scopecnt      int
 	regexpCache   sync.Map
+	importing     map[[2]string]struct{}
 }
 
 // Code is a compiled jq query.
@@ -131,18 +134,13 @@ func (c *compiler) compile(q *Query) error {
 }
 
 func (c *compiler) compileImport(i *Import) error {
-	var path, alias string
-	var err error
-	if i.ImportPath != "" {
-		path, alias = i.ImportPath, i.ImportAlias
-	} else {
-		path = i.IncludePath
-	}
+	path, alias := cmp.Or(i.ImportPath, i.IncludePath), i.ImportAlias
 	if c.moduleLoader == nil {
 		return fmt.Errorf("cannot load module: %q", path)
 	}
 	if strings.HasPrefix(alias, "$") {
 		var vals any
+		var err error
 		if moduleLoader, ok := c.moduleLoader.(interface {
 			LoadJSONWithMeta(string, map[string]any) (any, error)
 		}); ok {
@@ -164,7 +162,21 @@ func (c *compiler) compileImport(i *Import) error {
 		c.append(&code{op: opstore, v: c.pushVariable(alias + "::" + alias[1:])})
 		return nil
 	}
+	var meta string
+	if i.Meta != nil {
+		meta = i.Meta.String()
+	}
+	key := [2]string{path, meta}
+	if _, ok := c.importing[key]; ok {
+		return fmt.Errorf("circular import of %q", path)
+	}
+	if c.importing == nil {
+		c.importing = map[[2]string]struct{}{}
+	}
+	c.importing[key] = struct{}{}
+	defer delete(c.importing, key)
 	var q *Query
+	var err error
 	if moduleLoader, ok := c.moduleLoader.(interface {
 		LoadModuleWithMeta(string, map[string]any) (*Query, error)
 	}); ok {
@@ -177,6 +189,8 @@ func (c *compiler) compileImport(i *Import) error {
 		if q, err = moduleLoader.LoadModule(path); err != nil {
 			return err
 		}
+	} else {
+		return fmt.Errorf("module not found: %q", path)
 	}
 	c.appendCodeInfo("module " + path)
 	if err = c.compileModule(q, alias); err != nil {
@@ -193,23 +207,28 @@ func (c *compiler) compileModule(q *Query, alias string) error {
 		scope.depth--
 		scope.variables = scope.variables[:l]
 	}(len(scope.variables))
-	if alias != "" {
-		defer func(l int) {
-			for _, f := range scope.funcs[l:] {
-				f.name = alias + "::" + f.name
-			}
-		}(len(scope.funcs))
-	}
+	// Hide the functions defined so far from the module, and expose only the
+	// functions defined by the module itself, not by the modules it imports.
+	funcs := scope.funcs
+	scope.funcs = nil
 	for _, i := range q.Imports {
 		if err := c.compileImport(i); err != nil {
 			return err
 		}
 	}
+	l := len(scope.funcs)
 	for _, fd := range q.FuncDefs {
 		if err := c.compileFuncDef(fd, false); err != nil {
 			return err
 		}
 	}
+	for _, f := range scope.funcs[l:] {
+		if alias != "" {
+			f.name = alias + "::" + f.name
+		}
+		funcs = append(funcs, f)
+	}
+	scope.funcs = funcs
 	return nil
 }
 
@@ -344,7 +363,7 @@ func (c *compiler) compileFuncDef(e *FuncDef, builtin bool) error {
 		for _, arg := range e.Args {
 			if arg[0] == '$' {
 				c.appendCodeInfo(arg[1:])
-				w := c.createVariable(arg[1:])
+				w := c.newVariable()
 				c.append(&code{op: opstore, v: w})
 				vis = append(vis, varIndex{arg, w})
 			} else {
@@ -531,23 +550,36 @@ func (c *compiler) compileBind(l, r *Query, patterns []*Pattern) error {
 	if err := c.compileQuery(l); err != nil {
 		return err
 	}
+	return c.compilePatterns(patterns, func() error {
+		if len(patterns) == 1 && c.codes[len(c.codes)-2].op == opexpbegin {
+			c.codes[len(c.codes)-2].op = opnop
+		} else {
+			c.append(&code{op: opexpend})
+		}
+		return c.compileQuery(r)
+	})
+}
+
+func (c *compiler) compilePatterns(patterns []*Pattern, body func() error) error {
 	var pc int
 	var vs [][2]int
+	if len(patterns) > 1 {
+		for _, p := range patterns {
+			vs = c.pushPatternVariables(vs, p)
+		}
+	}
 	for i, p := range patterns {
 		var pcc int
-		var err error
 		if i < len(patterns)-1 {
 			defer c.lazy(func() *code {
 				return &code{op: opforkalt, v: pcc}
 			})()
 		}
-		if 0 < i {
-			for _, v := range vs {
-				c.append(&code{op: oppush, v: nil})
-				c.append(&code{op: opstore, v: v})
-			}
+		for _, v := range vs {
+			c.append(&code{op: oppush, v: nil})
+			c.append(&code{op: opstore, v: v})
 		}
-		if vs, err = c.compilePattern(vs[:0], p); err != nil {
+		if _, err := c.compilePattern(nil, p); err != nil {
 			return err
 		}
 		if i < len(patterns)-1 {
@@ -560,12 +592,40 @@ func (c *compiler) compileBind(l, r *Query, patterns []*Pattern) error {
 	if len(patterns) > 1 {
 		pc = len(c.codes)
 	}
-	if len(patterns) == 1 && c.codes[len(c.codes)-2].op == opexpbegin {
-		c.codes[len(c.codes)-2].op = opnop
-	} else {
-		c.append(&code{op: opexpend})
+	return body()
+}
+
+func (c *compiler) compileLoopPatterns(patterns []*Pattern, body func() error) error {
+	if len(patterns) == 1 && patterns[0].Name != "" {
+		return c.compilePatterns(patterns, body)
 	}
-	return c.compileQuery(r)
+	c.append(&code{op: opexpbegin})
+	return c.compilePatterns(patterns, func() error {
+		c.append(&code{op: opexpend})
+		return body()
+	})
+}
+
+func (c *compiler) pushPatternVariables(vs [][2]int, p *Pattern) [][2]int {
+	if p.Name != "" {
+		if v := c.pushVariable(p.Name); !slices.Contains(vs, v) {
+			vs = append(vs, v)
+		}
+	} else if len(p.Array) > 0 {
+		for _, p := range p.Array {
+			vs = c.pushPatternVariables(vs, p)
+		}
+	} else if len(p.Object) > 0 {
+		for _, kv := range p.Object {
+			if kv.Key != "" && kv.Key[0] == '$' {
+				vs = c.pushPatternVariables(vs, &Pattern{Name: kv.Key})
+			}
+			if kv.Val != nil {
+				vs = c.pushPatternVariables(vs, kv.Val)
+			}
+		}
+	}
+	return vs
 }
 
 func (c *compiler) compilePattern(vs [][2]int, p *Pattern) ([][2]int, error) {
@@ -598,7 +658,7 @@ func (c *compiler) compilePattern(vs [][2]int, p *Pattern) ([][2]int, error) {
 				}
 			} else if kv.KeyString != nil {
 				if key = kv.KeyString.Str; key == "" {
-					if err := c.compileString(kv.KeyString, nil); err != nil {
+					if err := c.compileString(kv.KeyString); err != nil {
 						return nil, err
 					}
 				}
@@ -687,22 +747,36 @@ func (c *compiler) compileIf(e *If) error {
 
 func (c *compiler) compileTry(e *Try) error {
 	c.appendCodeInfo(e)
+	return c.compileTryBody(func() error {
+		defer c.newScopeDepth()()
+		return c.compileQuery(e.Body)
+	}, e.Catch)
+}
+
+func (c *compiler) compileTryLast() error {
+	last := c.codes[len(c.codes)-1]
+	c.codes = c.codes[:len(c.codes)-1]
+	return c.compileTryBody(func() error {
+		c.append(last)
+		return nil
+	}, nil)
+}
+
+func (c *compiler) compileTryBody(body func() error, catch *Query) error {
 	setforktrybegin := c.lazy(func() *code {
 		return &code{op: opforktrybegin, v: len(c.codes)}
 	})
-	f := c.newScopeDepth()
-	if err := c.compileQuery(e.Body); err != nil {
+	if err := body(); err != nil {
 		return err
 	}
-	f()
 	c.append(&code{op: opforktryend})
 	defer c.lazy(func() *code {
 		return &code{op: opjump, v: len(c.codes)}
 	})()
 	setforktrybegin()
-	if e.Catch != nil {
+	if catch != nil {
 		defer c.newScopeDepth()()
-		return c.compileQuery(e.Catch)
+		return c.compileQuery(catch)
 	}
 	c.append(&code{op: opbacktrack})
 	return nil
@@ -725,17 +799,19 @@ func (c *compiler) compileReduce(e *Reduce) error {
 	if err := c.compileQuery(e.Query); err != nil {
 		return err
 	}
-	if _, err := c.compilePattern(nil, e.Pattern); err != nil {
+	if err := c.compileLoopPatterns(e.Patterns, func() error {
+		c.append(&code{op: opload, v: v})
+		f := c.newScopeDepth()
+		if err := c.compileQuery(e.Update); err != nil {
+			return err
+		}
+		f()
+		c.append(&code{op: opstore, v: v})
+		c.append(&code{op: opbacktrack})
+		return nil
+	}); err != nil {
 		return err
 	}
-	c.append(&code{op: opload, v: v})
-	f = c.newScopeDepth()
-	if err := c.compileQuery(e.Update); err != nil {
-		return err
-	}
-	f()
-	c.append(&code{op: opstore, v: v})
-	c.append(&code{op: opbacktrack})
 	setfork()
 	c.append(&code{op: oppop})
 	c.append(&code{op: opload, v: v})
@@ -756,26 +832,26 @@ func (c *compiler) compileForeach(e *Foreach) error {
 	if err := c.compileQuery(e.Query); err != nil {
 		return err
 	}
-	if _, err := c.compilePattern(nil, e.Pattern); err != nil {
-		return err
-	}
-	c.append(&code{op: opload, v: v})
-	f = c.newScopeDepth()
-	if err := c.compileQuery(e.Update); err != nil {
-		return err
-	}
-	f()
-	c.append(&code{op: opdup})
-	c.append(&code{op: opstore, v: v})
-	if e.Extract != nil {
-		defer c.newScopeDepth()()
-		return c.compileQuery(e.Extract)
-	}
-	return nil
+	return c.compileLoopPatterns(e.Patterns, func() error {
+		c.append(&code{op: opload, v: v})
+		f := c.newScopeDepth()
+		if err := c.compileQuery(e.Update); err != nil {
+			return err
+		}
+		f()
+		c.append(&code{op: opdup})
+		c.append(&code{op: opstore, v: v})
+		if e.Extract != nil {
+			defer c.newScopeDepth()()
+			return c.compileQuery(e.Extract)
+		}
+		return nil
+	})
 }
 
 func (c *compiler) compileLabel(e *Label) error {
 	c.appendCodeInfo(e)
+	defer c.newScopeDepth()()
 	v := c.pushVariable("$%" + e.Ident[1:])
 	c.append(&code{op: opforklabel, v: v})
 	return c.compileQuery(e.Body)
@@ -833,9 +909,9 @@ func (c *compiler) compileTerm(e *Term) error {
 	case TermTypeUnary:
 		return c.compileUnary(e.Unary)
 	case TermTypeFormat:
-		return c.compileFormat(e.Format, e.Str)
+		return c.compileFormat(e.Format)
 	case TermTypeString:
-		return c.compileString(e.Str, nil)
+		return c.compileString(e.Str)
 	case TermTypeIf:
 		return c.compileIf(e.If)
 	case TermTypeTry:
@@ -1005,13 +1081,21 @@ func (c *compiler) compileFunc(e *Func) error {
 				true,
 				-1,
 			)
+		case "_splits":
+			return c.compileCallInternal(
+				[3]any{c.funcSplits, len(e.Args), e.Name},
+				e.Args,
+				true,
+				-1,
+			)
 		default:
 			return c.compileCall(e.Name, e.Args)
 		}
 	}
 	if fn, ok := c.customFuncs[e.Name]; ok && fn.accept(len(e.Args)) {
+		// Path tracking in opcall recognizes built-in functions by name.
 		if err := c.compileCallInternal(
-			[3]any{fn.callback, len(e.Args), e.Name},
+			[3]any{fn.callback, len(e.Args), "custom:" + e.Name},
 			e.Args,
 			true,
 			-1,
@@ -1096,7 +1180,7 @@ func (c *compiler) compileModify() {
 		&code{op: opcall, v: [3]any{funcAllocator, 0, "_allocator"}},
 		&code{op: opstore, v: a},
 		&code{op: opload, v: v},
-		&code{op: opfork, v: len(c.codes) + 39}, // reduce [L1]
+		&code{op: opfork, v: len(c.codes) + 40}, // reduce [L1]
 		&code{op: oppathbegin},                  // path(p)
 		&code{op: opload, v: p},
 		&code{op: opcallpc},
@@ -1105,12 +1189,13 @@ func (c *compiler) compileModify() {
 		&code{op: opstore, v: p},                // as $p (.;
 		&code{op: opforklabel, v: l},            // label $l |
 		&code{op: opload, v: v},                 //
-		&code{op: opfork, v: len(c.codes) + 36}, // [L2]
+		&code{op: opfork, v: len(c.codes) + 37}, // [L2]
 		&code{op: oppop},                        // (getpath($p) |
+		&code{op: opload, v: a},
 		&code{op: opload, v: a},
 		&code{op: opload, v: p},
 		&code{op: opload, v: v},
-		&code{op: opcall, v: [3]any{internalFuncs["getpath"].callback, 1, "getpath"}},
+		&code{op: opcall, v: [3]any{funcGetpathWithAllocator, 2, "getpath"}},
 		&code{op: opload, v: f}, //                 f)
 		&code{op: opcallpc},
 		&code{op: opload, v: p}, //                 setpath($p; ...)
@@ -1118,8 +1203,8 @@ func (c *compiler) compileModify() {
 		&code{op: opcall, v: [3]any{funcSetpathWithAllocator, 3, "_setpath"}},
 		&code{op: opstore, v: v},
 		&code{op: opload, v: v},                 // ., break $l
-		&code{op: opfork, v: len(c.codes) + 34}, // [L4]
-		&code{op: opjump, v: len(c.codes) + 38}, // [L3]
+		&code{op: opfork, v: len(c.codes) + 35}, // [L4]
+		&code{op: opjump, v: len(c.codes) + 39}, // [L3]
 		&code{op: opload, v: l},                 // [L4]
 		&code{op: opcall, v: [3]any{funcBreak(""), 0, "_break"}},
 		&code{op: opload, v: p},   //               append $p to $d [L2]
@@ -1194,18 +1279,19 @@ func (c *compiler) funcBuiltins(any, []any) any {
 			}
 		}
 	}
-	sort.Slice(xs, func(i, j int) bool {
-		return xs[i].name < xs[j].name ||
-			xs[i].name == xs[j].name && xs[i].arity < xs[j].arity
+	slices.SortFunc(xs, func(x, y *funcNameArity) int {
+		return cmp.Or(cmp.Compare(x.name, y.name), cmp.Compare(x.arity, y.arity))
 	})
 	ys := make([]any, len(xs))
 	for i, x := range xs {
 		ys[i] = x.name + "/" + strconv.Itoa(x.arity)
 	}
-	return ys
+	return slices.Compact(ys)
 }
 
 func (c *compiler) funcInput(any, []any) any {
+	c.inputMu.Lock()
+	defer c.inputMu.Unlock()
 	v, ok := c.inputIter.Next()
 	if !ok {
 		return errors.New("break")
@@ -1223,7 +1309,11 @@ func (c *compiler) funcModulemeta(v any, _ []any) any {
 	}
 	var q *Query
 	var err error
-	if moduleLoader, ok := c.moduleLoader.(interface {
+	if moduleLoader, ok := c.moduleLoader.(*moduleLoader); ok {
+		if q, err = moduleLoader.loadModule(s, nil, false); err != nil {
+			return err
+		}
+	} else if moduleLoader, ok := c.moduleLoader.(interface {
 		LoadModuleWithMeta(string, map[string]any) (*Query, error)
 	}); ok {
 		if q, err = moduleLoader.LoadModuleWithMeta(s, nil); err != nil {
@@ -1235,6 +1325,8 @@ func (c *compiler) funcModulemeta(v any, _ []any) any {
 		if q, err = moduleLoader.LoadModule(s); err != nil {
 			return err
 		}
+	} else {
+		return fmt.Errorf("module not found: %q", s)
 	}
 	meta := q.Meta.ToValue()
 	if meta == nil {
@@ -1256,9 +1348,8 @@ func listModuleDefs(q *Query) []any {
 			xs = append(xs, &funcNameArity{fd.Name, len(fd.Args)})
 		}
 	}
-	sort.Slice(xs, func(i, j int) bool {
-		return xs[i].name < xs[j].name ||
-			xs[i].name == xs[j].name && xs[i].arity < xs[j].arity
+	slices.SortFunc(xs, func(x, y *funcNameArity) int {
+		return cmp.Or(cmp.Compare(x.name, y.name), cmp.Compare(x.arity, y.arity))
 	})
 	defs := make([]any, len(xs))
 	for i, x := range xs {
@@ -1274,11 +1365,7 @@ func listModuleDeps(q *Query) []any {
 		if v == nil {
 			v = make(map[string]any)
 		}
-		relpath := i.ImportPath
-		if relpath == "" {
-			relpath = i.IncludePath
-		}
-		v["relpath"] = relpath
+		v["relpath"] = cmp.Or(i.ImportPath, i.IncludePath)
 		if i.ImportAlias != "" {
 			v["as"] = strings.TrimPrefix(i.ImportAlias, "$")
 		}
@@ -1290,6 +1377,10 @@ func listModuleDeps(q *Query) []any {
 
 func (c *compiler) funcMatch(v any, args []any) any {
 	return funcMatch(v, args[0], args[1], args[2], &c.regexpCache)
+}
+
+func (c *compiler) funcSplits(v any, args []any) any {
+	return funcSplits(v, args[0], args[1], args[2], &c.regexpCache)
 }
 
 func (c *compiler) compileObject(e *Object) error {
@@ -1355,7 +1446,7 @@ func (c *compiler) compileObjectKeyVal(v [2]int, kv *ObjectKeyVal) error {
 			}
 		} else {
 			c.append(&code{op: opload, v: v})
-			if err := c.compileString(key, nil); err != nil {
+			if err := c.compileString(key); err != nil {
 				return err
 			}
 			if kv.Val == nil {
@@ -1448,59 +1539,53 @@ func (c *compiler) compileUnary(e *Unary) error {
 	}
 }
 
-func (c *compiler) compileFormat(format string, str *String) error {
-	f := formatToFunc(format)
-	if f == nil {
-		f = &Func{
-			Name: "format",
-			Args: []*Query{{Term: &Term{Type: TermTypeString, Str: &String{Str: format[1:]}}}},
-		}
+func (c *compiler) compileFormat(format string) error {
+	if name := formatToFunc(format); name != "" {
+		return c.compileCall(name, nil)
 	}
-	if str == nil {
-		return c.compileFunc(f)
-	}
-	return c.compileString(str, f)
+	return c.compileCall(
+		"format",
+		[]*Query{{Term: &Term{Type: TermTypeString, Str: &String{Str: format[1:]}}}},
+	)
 }
 
-func formatToFunc(format string) *Func {
+func formatToFunc(format string) string {
 	switch format {
 	case "@text":
-		return &Func{Name: "tostring"}
+		return "tostring"
 	case "@json":
-		return &Func{Name: "tojson"}
+		return "tojson"
 	case "@html":
-		return &Func{Name: "_tohtml"}
+		return "_tohtml"
 	case "@uri":
-		return &Func{Name: "_touri"}
+		return "_touri"
 	case "@urid":
-		return &Func{Name: "_tourid"}
+		return "_tourid"
 	case "@csv":
-		return &Func{Name: "_tocsv"}
+		return "_tocsv"
 	case "@tsv":
-		return &Func{Name: "_totsv"}
+		return "_totsv"
 	case "@sh":
-		return &Func{Name: "_tosh"}
+		return "_tosh"
 	case "@base64":
-		return &Func{Name: "_tobase64"}
+		return "_tobase64"
 	case "@base64d":
-		return &Func{Name: "_tobase64d"}
+		return "_tobase64d"
 	default:
-		return nil
+		return ""
 	}
 }
 
-func (c *compiler) compileString(s *String, f *Func) error {
+func (c *compiler) compileString(s *String) error {
 	if s.Queries == nil {
 		c.append(&code{op: opconst, v: s.Str})
 		return nil
 	}
-	if f == nil {
-		f = &Func{Name: "tostring"}
-	}
+	format := cmp.Or(s.Format, "@text")
 	var q *Query
 	for _, e := range s.Queries {
 		if e.Term.Str == nil {
-			e = &Query{Left: e, Op: OpPipe, Right: &Query{Term: &Term{Type: TermTypeFunc, Func: f}}}
+			e = &Query{Left: e, Op: OpPipe, Right: &Query{Term: &Term{Type: TermTypeFormat, Format: format}}}
 		}
 		if q == nil {
 			q = e
@@ -1522,6 +1607,14 @@ func (c *compiler) compileTermSuffix(e *Term, s *Suffix) error {
 		return nil
 	} else if s.Optional {
 		if len(e.SuffixList) > 0 {
+			if x := e.SuffixList[len(e.SuffixList)-1].Index; x != nil && x.toIndexKey() == nil {
+				// no need to clone (ref: compileTerm)
+				e.SuffixList = e.SuffixList[:len(e.SuffixList)-1]
+				if err := c.compileIndex(e, x); err != nil {
+					return err
+				}
+				return c.compileTryLast()
+			}
 			if u := e.SuffixList[len(e.SuffixList)-1].toTerm(); u != nil {
 				// no need to clone (ref: compileTerm)
 				e.SuffixList = e.SuffixList[:len(e.SuffixList)-1]
@@ -1530,6 +1623,11 @@ func (c *compiler) compileTermSuffix(e *Term, s *Suffix) error {
 				}
 				e = u
 			}
+		} else if e.Type == TermTypeIndex && e.Index.toIndexKey() == nil {
+			if err := c.compileIndex(&Term{Type: TermTypeIdentity}, e.Index); err != nil {
+				return err
+			}
+			return c.compileTryLast()
 		}
 		return c.compileTry(&Try{Body: &Query{Term: e}})
 	} else {
@@ -1585,15 +1683,16 @@ func (c *compiler) compileCallInternal(
 			return err
 		}
 		if internal {
-			switch len(c.codes) - pc {
-			case 2: // optimize identity argument (opscope, opret)
+			switch n := len(c.codes) - pc; {
+			case n == 2: // optimize identity argument (opscope, opret)
 				j := len(c.codes) - 3
 				c.codes[j] = &code{op: opload, v: v}
 				c.codes = c.codes[:j+1]
 				s := c.scopes[len(c.scopes)-1]
 				s.funcs = s.funcs[:len(s.funcs)-1]
 				c.deleteCodeInfo(name)
-			case 3: // optimize one instruction argument (opscope, opX, opret)
+			case n == 3 && c.codes[pc+1].op != opforklabel:
+				// optimize one instruction argument (opscope, opX, opret)
 				j := len(c.codes) - 4
 				if c.codes[j+2].op == opconst {
 					c.codes[j] = &code{op: oppush, v: c.codes[j+2].v}
@@ -1691,10 +1790,20 @@ L:
 }
 
 func (c *compiler) optimizeCodeOps() {
+	targets := make(map[int]struct{})
+	for _, code := range c.codes {
+		switch code.op {
+		case opfork, opforktrybegin, opforkalt, opjump, opjumpifnot:
+			targets[code.v.(int)] = struct{}{}
+		}
+	}
 	for i, next := len(c.codes)-1, (*code)(nil); i >= 0; i-- {
 		code := c.codes[i]
 		switch code.op {
 		case oppush, opdup, opload:
+			if _, ok := targets[i+1]; ok {
+				break
+			}
 			switch next.op {
 			case oppop:
 				code.op = opnop
