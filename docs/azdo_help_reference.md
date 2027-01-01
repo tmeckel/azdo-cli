@@ -336,6 +336,23 @@ Aliases
 a
 ```
 
+##### `azdo boards work-item relation list-type [ORG:]PROJECT [flags]`
+
+List work item relation types.
+
+```
+-q, --jq expression     Filter JSON output using a jq expression
+    --json fields[=*]   Output JSON with the specified fields. Prefix a field with '-' to exclude it.
+    --max-items int     Maximum number of relation types to display.
+-t, --template string   Format JSON output using a Go template; see "azdo help formatting"
+```
+
+Aliases
+
+```
+lt, list-types
+```
+
 ##### `azdo boards work-item relation remove [ORG:]PROJECT/ID [flags]`
 
 Remove a relation(s) from a work item.
